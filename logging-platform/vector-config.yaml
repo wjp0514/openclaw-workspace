@@ -1,0 +1,459 @@
+# Vector 0.49.0 配置
+# 从 Kafka 消费 OTel 格式日志，转换并写入 ES 9.0.3 Data Stream
+# 支持统一 Schema: syslog + filelog + wineventlog + sqlextract
+
+api:
+  enabled: true
+  address: 0.0.0.0:8686
+  playground: false
+
+# ==================== Sources ====================
+sources:
+  # Kafka 消费
+  kafka_logs:
+    type: kafka
+    bootstrap_servers: "${KAFKA_BROKERS:-kafka-0:9092,kafka-1:9092,kafka-2:9092}"
+    group_id: vector-logs-consumers
+    topics:
+      - logs-unified
+    
+    # 消费者配置
+    fetch_min_bytes: 1048576       # 1MB 批量拉取
+    fetch_wait_max_ms: 500
+    max_partition_fetch_bytes: 5242880  # 5MB
+    session_timeout_ms: 10000
+    
+    # 解码 OTel Protobuf (需要配置 codec)
+    decoding:
+      codec: bytes
+    
+    # 添加消费元数据
+    log_namespace: true
+
+  # 内部指标
+  vector_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 15
+
+# ==================== Transforms ====================
+transforms:
+  # 解析 OTel Protobuf/JSON 格式
+  parse_otel:
+    type: remap
+    inputs: ["kafka_logs"]
+    source: |
+      # 解析 JSON (如果 Kafka 中是 JSON 格式)
+      # 如果是 protobuf，需要用其他方式解析
+      . = parse_json!(string!(.message))
+      
+      # 确保有 @timestamp (ES Data Stream 必需)
+      if !exists(."@timestamp") {
+        if exists(.timestamp) {
+          ."@timestamp" = .timestamp
+        } else if exists(.observed_timestamp) {
+          ."@timestamp" = .observed_timestamp
+        } else {
+          ."@timestamp" = now()
+        }
+      }
+      
+      # 转换时间戳格式为 ISO8601
+      ts = ."@timestamp"
+      if is_integer(ts) {
+        # nanoseconds to milliseconds
+        ."@timestamp" = format_timestamp!(to_timestamp!(ts / 1000000), "%Y-%m-%dT%H:%M:%S.%3fZ")
+      }
+      
+      # 设置 event.ingested
+      .event.ingested = format_timestamp!(now(), "%Y-%m-%dT%H:%M:%S.%3fZ")
+      
+      # 提取 Resource 属性到顶层
+      if exists(.resource) {
+        if exists(.resource.attributes) {
+          res = .resource.attributes
+          
+          if exists(res."host.name") {
+            .host.name = res."host.name"
+          }
+          if exists(res."host.ip") {
+            .host.ip = res."host.ip"
+          }
+          if exists(res."host.os.type") {
+            .host.os.type = res."host.os.type"
+          }
+          if exists(res."service.name") {
+            .service.name = res."service.name"
+          }
+          if exists(res."service.version") {
+            .service.version = res."service.version"
+          }
+          if exists(res."service.type") {
+            .service.type = res."service.type"
+          }
+          if exists(res."cluster.name") {
+            .labels.cluster_name = res."cluster.name"
+          }
+          if exists(res."environment") {
+            .labels.environment = res."environment"
+          }
+        }
+      }
+      
+      # 提取 Attributes 到对应字段
+      if exists(.attributes) {
+        attrs = .attributes
+        
+        # 标准字段映射
+        if exists(attrs."log.level") {
+          .log.level = downcase!(attrs."log.level")
+        } else if exists(.severity_text) {
+          .log.level = downcase!(.severity_text)
+        }
+        
+        if exists(attrs."log.logger") {
+          .log.logger = attrs."log.logger"
+        }
+        
+        if exists(attrs."event.provider") {
+          .event.provider = attrs."event.provider"
+        }
+        if exists(attrs."event.kind") {
+          .event.kind = attrs."event.kind"
+        }
+        if exists(attrs."event.category") {
+          .event.category = attrs."event.category"
+        }
+        if exists(attrs."event.action") {
+          .event.action = attrs."event.action"
+        }
+        if exists(attrs."event.code") {
+          .event.code = string!(attrs."event.code")
+        }
+        if exists(attrs."event.outcome") {
+          .event.outcome = attrs."event.outcome"
+        }
+        
+        # Syslog 字段
+        if exists(attrs."syslog.facility.code") {
+          .syslog.facility.code = attrs."syslog.facility.code"
+        }
+        if exists(attrs."syslog.facility.name") {
+          .syslog.facility.name = attrs."syslog.facility.name"
+        }
+        if exists(attrs."syslog.priority") {
+          .syslog.priority = attrs."syslog.priority"
+        }
+        if exists(attrs."syslog.version") {
+          .syslog.version = attrs."syslog.version"
+        }
+        if exists(attrs."syslog.procid") {
+          .syslog.procid = attrs."syslog.procid"
+        }
+        if exists(attrs."syslog.msgid") {
+          .syslog.msgid = attrs."syslog.msgid"
+        }
+        
+        # Windows Event Log 字段
+        if exists(attrs."winlog.event_id") {
+          .winlog.event_id = string!(attrs."winlog.event_id")
+        }
+        if exists(attrs."winlog.provider_name") {
+          .winlog.provider_name = attrs."winlog.provider_name"
+        }
+        if exists(attrs."winlog.channel") {
+          .winlog.channel = attrs."winlog.channel"
+        }
+        if exists(attrs."winlog.computer_name") {
+          .winlog.computer_name = attrs."winlog.computer_name"
+        }
+        if exists(attrs."winlog.record_id") {
+          .winlog.record_id = string!(attrs."winlog.record_id")
+        }
+        if exists(attrs."winlog.task") {
+          .winlog.task = attrs."winlog.task"
+        }
+        if exists(attrs."winlog.opcode") {
+          .winlog.opcode = attrs."winlog.opcode"
+        }
+        if exists(attrs."winlog.keywords") {
+          .winlog.keywords = attrs."winlog.keywords"
+        }
+        if exists(attrs."winlog.process.thread.id") {
+          .winlog.process.thread.id = attrs."winlog.process.thread.id"
+        }
+        if exists(attrs."winlog.user.identifier") {
+          .winlog.user.identifier = attrs."winlog.user.identifier"
+        }
+        if exists(attrs."winlog.user.domain") {
+          .winlog.user.domain = attrs."winlog.user.domain"
+        }
+        if exists(attrs."winlog.user.name") {
+          .winlog.user.name = attrs."winlog.user.name"
+        }
+        if exists(attrs."winlog.user.type") {
+          .winlog.user.type = attrs."winlog.user.type"
+        }
+        
+        # SQL 字段
+        if exists(attrs."sql.database.name") {
+          .sql.database.name = attrs."sql.database.name"
+        }
+        if exists(attrs."sql.database.instance") {
+          .sql.database.instance = attrs."sql.database.instance"
+        }
+        if exists(attrs."sql.table.name") {
+          .sql.table.name = attrs."sql.table.name"
+        }
+        if exists(attrs."sql.operation") {
+          .sql.operation = attrs."sql.operation"
+        }
+        if exists(attrs."sql.query.text") {
+          .sql.query.text = attrs."sql.query.text"
+        }
+        if exists(attrs."sql.query.hash") {
+          .sql.query.hash = attrs."sql.query.hash"
+        }
+        if exists(attrs."sql.rows.affected") {
+          .sql.rows.affected = attrs."sql.rows.affected"
+        }
+        if exists(attrs."sql.duration.ms") {
+          .sql.duration.ms = attrs."sql.duration.ms"
+        }
+        if exists(attrs."sql.error.code") {
+          .sql.error.code = attrs."sql.error.code"
+        }
+        if exists(attrs."sql.error.message") {
+          .sql.error.message = attrs."sql.error.message"
+        }
+        
+        # 网络字段
+        if exists(attrs."source.ip") {
+          .source.ip = attrs."source.ip"
+        }
+        if exists(attrs."source.port") {
+          .source.port = attrs."source.port"
+        }
+        if exists(attrs."destination.ip") {
+          .destination.ip = attrs."destination.ip"
+        }
+        if exists(attrs."destination.port") {
+          .destination.port = attrs."destination.port"
+        }
+        
+        # 用户字段
+        if exists(attrs."user.name") {
+          .user.name = attrs."user.name"
+        }
+        if exists(attrs."user.id") {
+          .user.id = attrs."user.id"
+        }
+        if exists(attrs."user.domain") {
+          .user.domain = attrs."user.domain"
+        }
+        
+        # 进程字段
+        if exists(attrs."process.pid") {
+          .process.pid = attrs."process.pid"
+        }
+        if exists(attrs."process.name") {
+          .process.name = attrs."process.name"
+        }
+        if exists(attrs."process.command_line") {
+          .process.command_line = attrs."process.command_line"
+        }
+        if exists(attrs."process.parent.pid") {
+          .process.parent.pid = attrs."process.parent.pid"
+        }
+        
+        # 文件字段
+        if exists(attrs."log.file.path") {
+          .log.file.path = attrs."log.file.path"
+        }
+        if exists(attrs."log.file.name") {
+          .log.file.name = attrs."log.file.name"
+        }
+        if exists(attrs."log.offset") {
+          .log.offset = attrs."log.offset"
+        }
+        if exists(attrs."log.source.address") {
+          .log.source.address = attrs."log.source.address"
+        }
+        
+        # 自定义 labels
+        remaining = {}
+        reserved_keys = [
+          "log.level", "log.logger", "event.provider", "event.kind",
+          "event.category", "event.action", "event.code", "event.outcome",
+          "syslog.facility.code", "syslog.facility.name", "syslog.priority",
+          "winlog.event_id", "winlog.provider_name", "winlog.channel",
+          "sql.database.name", "sql.operation", "source.ip", "user.name"
+        ]
+        for_each(attrs) -> |key, value| {
+          if !includes(reserved_keys, key) {
+            remaining = set!(remaining, [key], value)
+          }
+        }
+        if length(remaining) > 0 {
+          .labels = remaining
+        }
+      }
+      
+      # 设置 message (从 body 或 message 字段)
+      if exists(.body) {
+        if is_object(.body) {
+          .message = encode_json(.body)
+        } else {
+          .message = string!(.body)
+        }
+      } else if exists(.message) {
+        .message = string!(.message)
+      }
+      
+      # 设置 trace/span ID
+      if exists(.trace_id) {
+        .trace.id = .trace_id
+      }
+      if exists(.span_id) {
+        .span.id = .span_id
+      }
+      
+      # 清理临时字段
+      del(.timestamp)
+      del(.observed_timestamp)
+      del(.severity_text)
+      del(.severity_number)
+      del(.body)
+      del(.resource)
+      del(.attributes)
+      del(.trace_id)
+      del(.span_id)
+      del(.trace_flags)
+      del(.flags)
+      del(.instrumentation_scope)
+      del(.dropped_attributes_count)
+      del(.dropped_resource_attributes_count)
+
+  # 日志级别标准化 (兜底)
+  normalize_level:
+    type: remap
+    inputs: ["parse_otel"]
+    source: |
+      if exists(.log.level) {
+        level = downcase!(.log.level)
+        
+        # 标准化映射
+        if level == "trace" || level == "tracing" || level == "verbose" {
+          .log.level = "trace"
+        } else if level == "debug" || level == "dbg" {
+          .log.level = "debug"
+        } else if level == "info" || level == "information" || level == "informational" {
+          .log.level = "info"
+        } else if level == "warn" || level == "warning" {
+          .log.level = "warn"
+        } else if level == "error" || level == "err" {
+          .log.level = "error"
+        } else if level == "fatal" || level == "critical" || level == "emergency" || level == "alert" {
+          .log.level = "fatal"
+        }
+      } else {
+        .log.level = "info"  # 默认级别
+      }
+
+  # 字段裁剪 (减少存储)
+  trim_fields:
+    type: remap
+    inputs: ["normalize_level"]
+    source: |
+      # 限制 message 长度 (防止超大日志)
+      max_msg_len = 32766  # ES keyword 最大长度
+      if exists(.message) && length(.message) > max_msg_len {
+        .message = slice!(.message, 0, max_msg_len)
+        .labels.message_truncated = true
+        .labels.original_length = length(.message)
+      }
+      
+      # 限制 command_line 长度
+      if exists(.process.command_line) && length(.process.command_line) > 4096 {
+        .process.command_line = slice!(.process.command_line, 0, 4096)
+      }
+      
+      # 限制 SQL 查询长度
+      if exists(.sql.query.text) && length(.sql.query.text) > 8192 {
+        .sql.query.text = slice!(.sql.query.text, 0, 8192)
+        .labels.sql_query_truncated = true
+      }
+
+# ==================== Sinks ====================
+sinks:
+  # Elasticsearch Data Stream
+  elasticsearch:
+    type: elasticsearch
+    inputs: ["trim_fields"]
+    endpoints:
+      - "${ES_ENDPOINT:-http://localhost:9200}"
+    
+    # Data Stream 配置 (ES 9.x)
+    data_stream:
+      type: logs
+      dataset: unified
+      namespace: "${ES_NAMESPACE:-production}"
+    
+    # 认证
+    auth:
+      strategy: basic
+      user: "${ES_USER:-elastic}"
+      password: "${ES_PASSWORD:-changeme}"
+    
+    # 批量写入配置
+    batch:
+      max_bytes: 10485760      # 10MB
+      max_events: 1000
+      timeout_secs: 5
+    
+    # 压缩
+    compression: gzip
+    
+    # 请求配置
+    request:
+      timeout_secs: 30
+      retry_initial_backoff_secs: 1
+      retry_max_duration_secs: 60
+      concurrency: adaptive
+    
+    # TLS (生产环境启用)
+    # tls:
+    #   verify_certificate: true
+    #   ca_file: /etc/vector/certs/ca.crt
+    
+    # 健康检查
+    healthcheck:
+      enabled: true
+    
+    # 缓冲区 (防止数据丢失)
+    buffer:
+      type: disk
+      max_size: 10737418240    # 10GB
+      when_full: block
+
+  # Prometheus 指标导出
+  prometheus:
+    type: prometheus_exporter
+    inputs: ["vector_metrics"]
+    address: 0.0.0.0:9090
+    default_namespace: vector
+
+  # Console 调试 (开发用)
+  console:
+    type: console
+    inputs: ["trim_fields"]
+    encoding:
+      codec: json
+      json:
+        pretty: true
+    # 只输出前几条用于调试
+    # inputs: ["trim_fields"]
+
+# ==================== Healthchecks ====================
+healthchecks:
+  enabled: true
+  require_healthy: false
